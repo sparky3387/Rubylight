@@ -515,13 +515,15 @@ jobs:
           key: wdk-iddcx-${{ hashFiles('rust/drivers/rubylight-vdisplay/fetch-iddcx.ps1') }}
       # The release list the package takes the previous release's service from
       # (rust/release/previous_service.py), read here so that the build itself
-      # holds no token.
+      # holds no token. A fork has no releases of its own: it reads upstream's,
+      # as previous_service.py does by default.
       - name: List releases
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASES_REPOSITORY: ${{ github.event.repository.fork && 'RamazanKara/Rubylight' || github.repository }}
         run: |
           [Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-          $raw = gh api --paginate --slurp "repos/$env:GITHUB_REPOSITORY/releases?per_page=100"
+          $raw = gh api --paginate --slurp "repos/$env:RELEASES_REPOSITORY/releases?per_page=100"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $raw | python -c "import json, sys; pages = json.load(sys.stdin.buffer); json.dump([r for p in pages for r in p if not r.get('prerelease') or any(a.get('name', '').endswith('-windows-x64.zip') for a in r.get('assets', []))], open(sys.argv[1], 'w', encoding='utf-8'))" "$env:RUNNER_TEMP\releases.json"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
