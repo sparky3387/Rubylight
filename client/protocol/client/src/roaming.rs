@@ -329,6 +329,19 @@ impl Roaming {
         self.attempt.as_ref().map(|attempt| attempt.trigger)
     }
 
+    /// How long the running attempt, one a host silence started, has gone without a
+    /// CHALLENGE: None for a network change's attempt, or once the host answered. A host that
+    /// never answers PROBEs from the stream's own socket may have stopped taking anything from
+    /// it (a firewall on the PC that blocked the connection when its network profile changed),
+    /// so the client moves the stream to new ports ([`crate::control::driver::SILENT_REBIND_AFTER`]).
+    pub fn unanswered_silence(&self, now: Instant) -> Option<Duration> {
+        let attempt = self.attempt.as_ref()?;
+        (attempt.trigger == RoamTrigger::HostSilent
+            && attempt.confirmed.is_empty()
+            && attempt.confirming.is_none())
+        .then(|| now.saturating_duration_since(attempt.started))
+    }
+
     /// Starts an attempt, or restarts the running one's fast probes under a fresh `nonce_c`.
     /// A network change restarts it as a new attempt on the new network: its trigger, start
     /// and give-up time are the change's, and [`RoamEvent::Started`] is reported again.

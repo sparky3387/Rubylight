@@ -165,6 +165,8 @@ pub(super) struct Shared {
     pub(super) roam_request: Mutex<Option<u32>>,
     /// [`ControlHandle::hold_roaming`]: no attempts.
     pub(super) roam_held: AtomicBool,
+    /// [`ControlHandle::take_rebind_wanted`]: a host silence's attempt went unanswered.
+    pub(super) rebind_wanted: AtomicBool,
     /// A socket from [`ControlHandle::move_to`] the control thread has not moved to.
     pub(super) next_socket: Mutex<Option<UdpSocket>>,
     /// Where the control socket is bound, or moving to.
@@ -278,6 +280,13 @@ impl ControlHandle {
         drop(request);
         self.wake();
         true
+    }
+
+    /// Whether a host silence's roaming attempt went unanswered from the stream's ports
+    /// ([`super::SILENT_REBIND_AFTER`]): the session should move every socket to new ports on
+    /// the same address and call [`ControlHandle::network_changed`]. Taking it clears it.
+    pub fn take_rebind_wanted(&self) -> bool {
+        self.shared.rebind_wanted.swap(false, Ordering::AcqRel)
     }
 
     /// Whether both the host and the client have roaming on.
@@ -401,6 +410,7 @@ mod tests {
                 roaming: true,
                 roam_request: Mutex::new(None),
                 roam_held: AtomicBool::new(false),
+                rebind_wanted: AtomicBool::new(false),
                 next_socket: Mutex::new(None),
                 local: Mutex::new(bound),
                 waker,

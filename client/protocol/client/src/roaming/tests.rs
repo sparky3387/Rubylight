@@ -426,6 +426,33 @@ fn a_failed_attempt_counts_what_it_dropped() {
 }
 
 #[test]
+fn only_an_unanswered_silence_counts_as_unanswered() {
+    let now = Instant::now();
+    let later = now + Duration::from_millis(1500);
+    let mut roaming = Roaming::new(&vectors::RIKEY, MAX_ATTEMPT);
+    let mut host = FakeHost::new();
+    assert_eq!(roaming.unanswered_silence(later), None, "no attempt");
+    roaming.start(now, RoamTrigger::HostSilent, 0, NONCE);
+    roaming.poll(now);
+    sent(&mut roaming);
+    assert_eq!(
+        roaming.unanswered_silence(later),
+        Some(Duration::from_millis(1500))
+    );
+    // The host answered on the stream's ports: they still work.
+    let challenge = host.send(Payload::Challenge {
+        nonce_c: NONCE,
+        challenge: 5,
+    });
+    roaming.handle_datagram(now, &challenge).unwrap();
+    assert_eq!(roaming.unanswered_silence(later), None, "answered");
+    // A network change's attempt moved the sockets already.
+    let mut changed = Roaming::new(&vectors::RIKEY, MAX_ATTEMPT);
+    changed.start(now, RoamTrigger::NetworkChanged, 0, NONCE);
+    assert_eq!(changed.unanswered_silence(later), None, "a network change");
+}
+
+#[test]
 fn a_network_change_during_a_silence_takes_over_the_attempt() {
     let now = Instant::now();
     let mut roaming = Roaming::new(&vectors::RIKEY, MAX_ATTEMPT);

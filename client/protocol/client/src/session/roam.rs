@@ -283,8 +283,13 @@ impl Roamer {
         self.stop.stop();
     }
 
-    /// Looks up the route toward the host and moves the media when it changed.
+    /// Looks up the route toward the host and moves the media when it changed, or to new
+    /// ports when the host stopped answering the stream's own ([`Roamer::rebind`]).
     fn poll(&self, now: Instant) {
+        if self.control.take_rebind_wanted() {
+            self.rebind();
+            return;
+        }
         // No route at all: nothing to move to yet, and the grace period runs.
         let Ok(route) = net::local_address_toward(self.remote) else {
             return;
@@ -362,6 +367,34 @@ impl Roamer {
             }
         }
         self.control.network_changed(true)
+    }
+
+    /// The host went silent and did not answer roaming from the stream's ports
+    /// ([`crate::control::driver::SILENT_REBIND_AFTER`]): moves the control stream and the
+    /// media to new ports on the same address and starts the roam from there. A firewall on
+    /// the PC that blocked the old connections (Windows Firewall rebuilding its filters when the
+    /// network changes from Public to Private) lets the new ones through, and the host moves
+    /// the session to them. A move that fails changes nothing: the attempt runs on.
+    fn rebind(&self) {
+        let mut state = lock(&self.state);
+        if state.held {
+            return;
+        }
+        let local = net::with_port(state.local, 0);
+        match self.move_all(&mut state, local) {
+            Ok(()) => self.shared.log(&format!(
+                "Roaming: the PC did not answer on the stream's ports; moved to new ports on {}",
+                local.ip()
+            )),
+            Err(e) => {
+                self.shared.warn(&format!(
+                    "Roaming: could not move to new ports on {}: {e}",
+                    local.ip()
+                ));
+                return;
+            }
+        }
+        self.control.network_changed(true);
     }
 
     /// [`super::Session::roam_to`].

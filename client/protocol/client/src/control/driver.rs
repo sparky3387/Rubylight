@@ -78,6 +78,13 @@ const MAX_IDLE_WAIT: Duration = Duration::from_millis(50);
 /// After a failed roaming attempt, the next silence starts another this long later at the
 /// earliest.
 const ROAM_RETRY_AFTER: Duration = Duration::from_secs(10);
+/// A host silence's roaming attempt that the host has not answered for this long moves the
+/// stream to new ports on the same address and starts over from there. Windows Firewall, when
+/// the PC's network changes from Public to Private (a few seconds after it wakes from sleep),
+/// rebuilds its filters and keeps blocking every connection it caught in between, while a new
+/// one from another port is let through. The host's roaming then moves the session to the new
+/// ports, before its own timeout ends it.
+pub const SILENT_REBIND_AFTER: Duration = Duration::from_millis(1500);
 
 /// How long the control thread may sleep before its next service: the earliest of ENet's next
 /// resend or ping (`enet`) and the session, roaming, and held-disconnect timers, capped at
@@ -140,6 +147,8 @@ struct RoamTriggers {
     retry_at: Option<Instant>,
     /// Roaming is held ([`ControlHandle::hold_roaming`]).
     held: bool,
+    /// The running silence's attempt already asked for new ports ([`SILENT_REBIND_AFTER`]).
+    rebind_asked: bool,
 }
 
 impl RoamTriggers {
@@ -176,8 +185,23 @@ impl RoamTriggers {
             && !self.retry_at.is_some_and(|at| now < at)
         {
             self.contact = contact;
+            self.rebind_asked = false;
             roaming.start(now, RoamTrigger::HostSilent, 0, OsRng.next_u64());
         }
+    }
+
+    /// Whether the running silence's attempt should move the stream to new ports now: once
+    /// per attempt, after [`SILENT_REBIND_AFTER`] without an answer.
+    fn rebind_due(&mut self, roaming: &Roaming, now: Instant) -> bool {
+        let due = !self.held
+            && !self.rebind_asked
+            && roaming
+                .unanswered_silence(now)
+                .is_some_and(|silent| silent >= SILENT_REBIND_AFTER);
+        if due {
+            self.rebind_asked = true;
+        }
+        due
     }
 
     /// After a failed attempt the peer may live on through a long grace period: the next
@@ -284,6 +308,7 @@ pub fn connect(
         roaming,
         roam_request: Mutex::new(None),
         roam_held: AtomicBool::new(false),
+        rebind_wanted: AtomicBool::new(false),
         next_socket: Mutex::new(None),
         local: Mutex::new(bound),
         waker,
@@ -581,6 +606,10 @@ impl ControlClient {
         let held = self.shared.roam_held.load(Ordering::Acquire);
         self.roam_triggers
             .update(roaming, now, contact, request, held);
+        if self.roam_triggers.rebind_due(roaming, now) {
+            // The session's roamer binds the new sockets and restarts the attempt from them.
+            self.shared.rebind_wanted.store(true, Ordering::Release);
+        }
         let timer = roaming.poll(now);
         // The host's control port, from whichever address it answers.
         let to = self
