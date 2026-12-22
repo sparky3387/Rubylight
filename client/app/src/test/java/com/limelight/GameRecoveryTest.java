@@ -660,8 +660,9 @@ public class GameRecoveryTest {
                 assertFalse(game.isFinishing());
                 assertNull(ReflectionHelpers.getField(game, "streamMenu"));
                 assertNotNull(ReflectionHelpers.getField(game, "pendingRecovery"));
-                assertEquals(game.getString(R.string.conn_stage_finding),
-                        game.spinner.dialog().<android.widget.TextView>findViewById(R.id.conn_word).getText().toString());
+                // The stream showed video, so the last frame is held instead of the reconnect screen.
+                assertNull(game.spinner);
+                assertTrue(RecoveryHold.active());
                 assertTrue(awaitRecoveryLaunch(game, 1).getBooleanExtra("RecoveryMediaFailure", false));
             } finally {
                 cleanupRecovery(game);
