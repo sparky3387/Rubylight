@@ -627,6 +627,10 @@ impl Gamepads {
             bail!("controller ID out of range");
         }
         self.wait_detach_before_plug(id);
+        if self.active.is_empty() {
+            // The sign-in screen's touch keyboard starts with the first controller.
+            crate::input::lock_curtain::raise_sign_in_before_plug();
+        }
         if self.ensure_dualsense(id)? {
             return Ok(());
         }
