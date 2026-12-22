@@ -3,6 +3,8 @@
     <string name="title_auto_reconnect">자동 재연결</string>
     <string name="summary_auto_reconnect">연결이 끊어지면 실행 중인 게임에 자동으로 다시 연결합니다(분당 최대 5회 시도).</string>
     <string name="stream_recovery_attempt">다시 연결 중 · %2$d회 중 %1$d번째 시도</string>
+    <string name="stream_recovery_hold">PC에 다시 연결 중…</string>
+    <string name="stream_recovery_session_switch">PC의 Windows 세션이 전환되었습니다. 다시 연결 중…</string>
     <string name="stream_recovery_session_changed">이전 게임 세션을 더 이상 사용할 수 없습니다. 게임을 새로 시작하거나 교체하지 않도록 자동 복구를 중지했습니다.</string>
     <string name="continue_here_browser_stream">다른 기기가 브라우저에서 이 게임을 플레이 중이라 이 스트림을 함께 실행할 수 없습니다. 먼저 해당 스트림을 종료하세요.</string>
     <string name="stream_recovery_exhausted">자동 복구가 1분 안에 다시 연결하지 못했습니다. 게임은 종료되지 않았습니다. 연결을 확인한 후 다시 연결을 선택해 재시도하세요.</string>

@@ -177,10 +177,39 @@ public class GameRecoveryHandoffTest {
         }
     }
 
+    // A drop after video holds the last frame under a banner instead of the reconnect screen
+    // (RecoveryHold); the retry is queued all the same.
+    @Test
+    @Config(shadows = RecoveryBridge.class, instrumentedPackages = "com.limelight.nvstream.jni")
+    public void aDropAfterVideoHoldsTheLastFrameUnderABannerInsteadOfTheReconnectScreen() throws Exception {
+        Game game = establishedGame();
+        android.widget.TextView overlay = new android.widget.TextView(game);
+        ReflectionHelpers.setField(game, "notificationOverlayView", overlay);
+        try {
+            assertTrue(game.streamRecovery.tryAutomaticRecovery());
+            assertNotNull(game.pendingRecovery);
+            assertNull("no reconnect screen while the hold runs", game.spinner);
+            assertTrue(RecoveryHold.active());
+            assertEquals(game.getString(R.string.stream_recovery_hold), overlay.getText().toString());
+            assertEquals(android.view.View.VISIBLE, overlay.getVisibility());
+            // The hold lasts the Network dropout timeout, 10 s when it is Off.
+            assertTrue(RecoveryHold.remainingMs() > 9000 && RecoveryHold.remainingMs() <= 10000);
+            // A recovery that gives up ends it.
+            game.streamRecovery.showReconnectDialog(R.string.conn_terminated_title, "gave up");
+            assertFalse(RecoveryHold.active());
+            assertEquals(android.view.View.GONE, overlay.getVisibility());
+        } finally {
+            cleanupRecovery(game);
+        }
+    }
+
     @Test
     @Config(shadows = RecoveryBridge.class, instrumentedPackages = "com.limelight.nvstream.jni")
     public void cancellationStopsAQueuedRetryBeforeTheNextActivityCanStart() throws Exception {
         Game game = establishedGame();
+        // No video yet: the reconnect screen, with Cancel, shows at once (a drop after video holds
+        // the last frame first, aDropAfterVideoHoldsTheLastFrameUnderABannerInsteadOfTheReconnectScreen).
+        ReflectionHelpers.setField(ReflectionHelpers.getField(game, "decoderRenderer"), "lastVideoFrameTimeMs", 0L);
         try {
             assertTrue(game.streamRecovery.tryAutomaticRecovery());
             assertNotNull(game.pendingRecovery);

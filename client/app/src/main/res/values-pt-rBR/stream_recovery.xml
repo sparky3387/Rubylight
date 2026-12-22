@@ -3,6 +3,8 @@
     <string name="title_auto_reconnect">Reconexão automática</string>
     <string name="summary_auto_reconnect">Reconecta automaticamente ao jogo em execução se a conexão cair (até 5 tentativas por minuto).</string>
     <string name="stream_recovery_attempt">Reconectando · Tentativa %1$d de %2$d</string>
+    <string name="stream_recovery_hold">Reconectando ao PC…</string>
+    <string name="stream_recovery_session_switch">O PC trocou de sessão do Windows. Reconectando…</string>
     <string name="stream_recovery_session_changed">A sessão de jogo anterior não está mais disponível. A recuperação automática foi interrompida para evitar iniciar ou substituir um jogo.</string>
     <string name="continue_here_browser_stream">Outro dispositivo está jogando este jogo em um navegador, e esta transmissão não pode rodar ao mesmo tempo. Encerre aquela transmissão primeiro.</string>
     <string name="stream_recovery_exhausted">A recuperação automática não conseguiu reconectar em um minuto. Seu jogo não foi encerrado. Verifique a conexão e escolha Reconectar para tentar novamente.</string>

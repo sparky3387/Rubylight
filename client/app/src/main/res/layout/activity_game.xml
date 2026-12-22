@@ -22,6 +22,17 @@
         <requestFocus />
     </com.limelight.ui.StreamView>
 
+    <!-- The last frame of a stream that dropped, held while it reconnects (RecoveryHold). -->
+    <ImageView
+        android:id="@+id/recoveryFrame"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:layout_gravity="center"
+        android:scaleType="fitCenter"
+        android:background="@android:color/black"
+        android:importantForAccessibility="no"
+        android:visibility="gone" />
+
     <com.limelight.ui.LocalCursorView
         android:id="@+id/localCursor"
         android:layout_width="wrap_content"

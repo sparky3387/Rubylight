@@ -3,6 +3,8 @@
     <string name="title_auto_reconnect">自动重连</string>
     <string name="summary_auto_reconnect">连接断开时自动重新连接到运行中的游戏（每分钟最多尝试 5 次）。</string>
     <string name="stream_recovery_attempt">正在重新连接 · 第 %1$d 次尝试，共 %2$d 次</string>
+    <string name="stream_recovery_hold">正在重新连接到电脑…</string>
+    <string name="stream_recovery_session_switch">电脑已切换 Windows 会话。正在重新连接…</string>
     <string name="stream_recovery_session_changed">之前的游戏会话已不可用。为避免启动或替换游戏，已停止自动恢复。</string>
     <string name="continue_here_browser_stream">另一台设备正在浏览器中玩这款游戏，此串流无法同时运行。请先结束那个串流。</string>
     <string name="stream_recovery_exhausted">自动恢复未能在一分钟内重新连接。你的游戏未被退出。请检查连接，然后选择“重新连接”再试一次。</string>

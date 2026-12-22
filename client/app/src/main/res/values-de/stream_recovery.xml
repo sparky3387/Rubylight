@@ -3,6 +3,8 @@
     <string name="title_auto_reconnect">Automatisch neu verbinden</string>
     <string name="summary_auto_reconnect">Verbindet bei Verbindungsabbruch automatisch wieder mit dem laufenden Spiel (bis zu 5 Versuche pro Minute).</string>
     <string name="stream_recovery_attempt">Verbindung wird wiederhergestellt · Versuch %1$d von %2$d</string>
+    <string name="stream_recovery_hold">Verbindung zum PC wird wiederhergestellt…</string>
+    <string name="stream_recovery_session_switch">Der PC hat die Windows-Sitzung gewechselt. Verbindung wird wiederhergestellt…</string>
     <string name="stream_recovery_session_changed">Die vorherige Spielsitzung ist nicht mehr verfügbar. Die automatische Wiederherstellung wurde angehalten, damit kein Spiel gestartet oder ersetzt wird.</string>
     <string name="continue_here_browser_stream">Ein anderes Gerät spielt dieses Spiel im Browser, und dieser Stream kann nicht daneben laufen. Beende zuerst den anderen Stream.</string>
     <string name="stream_recovery_exhausted">Die Verbindung konnte innerhalb einer Minute nicht wiederhergestellt werden. Dein Spiel wurde nicht beendet. Prüfe die Verbindung und wähle dann Erneut verbinden.</string>

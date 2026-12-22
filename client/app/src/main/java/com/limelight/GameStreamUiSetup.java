@@ -133,8 +133,13 @@ final class GameStreamUiSetup {
         game.setContentView(R.layout.activity_game);
         game.streamRecovery.readRecoveryBudget(SystemClock.elapsedRealtime());
         boolean recovering = game.streamRecovery.isRecoveryAttempt();
-        game.spinner = conn.showConnecting(game.getString(recovering ? R.string.conn_stage_finding : R.string.conn_establishing_title),
-                recovering ? game.streamRecovery.attemptText(game.streamRecovery.isTripResume()) : null);
+        // An automatic reconnect within its hold shows the last frame and a banner instead
+        // (RecoveryHold, shown once the overlay views exist below).
+        final boolean holdingLastFrame = recovering && RecoveryHold.active();
+        if (!holdingLastFrame) {
+            game.spinner = conn.showConnecting(game.getString(recovering ? R.string.conn_stage_finding : R.string.conn_establishing_title),
+                    recovering ? game.streamRecovery.attemptText(game.streamRecovery.isTripResume()) : null);
+        }
 
         StreamLayers.Network startNetwork = null;
         String seenNetwork = game.getIntent().getStringExtra(Game.EXTRA_STREAM_NETWORK);
@@ -229,6 +234,7 @@ final class GameStreamUiSetup {
                 backgroundTouchView);
 
         game.notificationOverlayView = game.findViewById(R.id.notificationOverlay);
+        if (holdingLastFrame) game.streamRecovery.showHold();
         game.streamMenuHint = game.findViewById(R.id.streamMenuHint);
         game.streamMenuHint.getViewTreeObserver().addOnGlobalLayoutListener(() ->
                 game.overlays.placeStreamMenuHint());

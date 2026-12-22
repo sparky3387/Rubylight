@@ -3,6 +3,8 @@
     <string name="title_auto_reconnect">Otomatik yeniden bağlan</string>
     <string name="summary_auto_reconnect">Bağlantı kesilirse çalışan oyununuza otomatik olarak yeniden bağlanır (dakikada en fazla 5 deneme).</string>
     <string name="stream_recovery_attempt">Yeniden bağlanılıyor · Deneme %1$d/%2$d</string>
+    <string name="stream_recovery_hold">Bilgisayara yeniden bağlanılıyor…</string>
+    <string name="stream_recovery_session_switch">Bilgisayar Windows oturumunu değiştirdi. Yeniden bağlanılıyor…</string>
     <string name="stream_recovery_session_changed">Önceki oyun oturumu artık kullanılamıyor. Bir oyunun başlatılmasını veya değiştirilmesini önlemek için otomatik kurtarma durduruldu.</string>
     <string name="continue_here_browser_stream">Başka bir cihaz bu oyunu tarayıcıda oynuyor ve bu yayın onunla birlikte çalışamaz. Önce o yayını sonlandırın.</string>
     <string name="stream_recovery_exhausted">Otomatik kurtarma bir dakika içinde yeniden bağlanamadı. Oyununuz kapatılmadı. Bağlantıyı kontrol edin, ardından tekrar denemek için Yeniden bağlan’ı seçin.</string>

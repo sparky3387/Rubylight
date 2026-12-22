@@ -395,6 +395,8 @@ final class GameRecoveryTestSupport {
 
     static void cleanupRecovery(Game game) {
         ReflectionHelpers.callInstanceMethod(game.streamRecovery, "cancelAutomaticRecovery");
+        // A held last frame outlives its activity by design (it spans the hand-off): not a test.
+        RecoveryHold.clear();
         // The replacement activity is intercepted in these tests. Detach the
         // connecting screen here so its pending artwork cannot animate in the
         // next test's looper while Robolectric rebuilds the application.

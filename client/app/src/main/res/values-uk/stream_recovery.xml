@@ -3,6 +3,8 @@
     <string name="title_auto_reconnect">Автоперепід’єднання</string>
     <string name="summary_auto_reconnect">Автоматично перепід’єднується до запущеної гри при обриві зв’язку (до 5 спроб за хвилину).</string>
     <string name="stream_recovery_attempt">Повторне підключення · Спроба %1$d з %2$d</string>
+    <string name="stream_recovery_hold">Повторне підключення до ПК…</string>
+    <string name="stream_recovery_session_switch">ПК перемкнув сеанс Windows. Повторне підключення…</string>
     <string name="stream_recovery_session_changed">Попередній ігровий сеанс більше недоступний. Автоматичне відновлення зупинено, щоб не запустити й не замінити гру.</string>
     <string name="continue_here_browser_stream">Інший пристрій грає в цю гру в браузері, і ця трансляція не може працювати паралельно. Спочатку завершіть ту трансляцію.</string>
     <string name="stream_recovery_exhausted">Автоматичному відновленню не вдалося підключитися протягом однієї хвилини. Гру не закрито. Перевірте з’єднання та виберіть «Підключитися знову», щоб повторити спробу.</string>
