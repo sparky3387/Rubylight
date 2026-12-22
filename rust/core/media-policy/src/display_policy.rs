@@ -7,8 +7,8 @@ mod arrangement;
 mod watch;
 
 pub use arrangement::{
-    Arrangement, HostDisplay, beside_the_users, chosen_layout, layout_mismatch, recalled_over,
-    switched_back_on,
+    Arrangement, HostDisplay, OnNow, beside_the_users, chosen_layout, layout_mismatch,
+    recalled_over, switched_back_on, switched_back_on_at,
 };
 pub use watch::{
     HeartbeatThrottle, LayoutAction, LayoutWatch, PrimaryAction, PrimaryChange, PrimaryWatch,

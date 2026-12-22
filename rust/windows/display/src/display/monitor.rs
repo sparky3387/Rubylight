@@ -1,5 +1,5 @@
 //! Connected display descriptor shared across topology queries, HDR state, and arrangement.
-use super::topology::{is_physical_monitor, is_rubylight_monitor};
+use super::topology::{is_physical_monitor, is_rubylight_monitor, monitor_port};
 use super::*;
 
 #[derive(Clone, Serialize)]
@@ -46,5 +46,10 @@ impl Monitor {
     /// be read for the moment, as while it comes or goes, could be either.
     pub fn is_known_physical(&self) -> bool {
         is_physical_monitor(&self.monitor_device_path)
+    }
+    /// The connector this display is on, which stays the same when it comes back with
+    /// another EDID (and so another device id).
+    pub fn port(&self) -> Option<String> {
+        monitor_port(&self.monitor_device_path)
     }
 }

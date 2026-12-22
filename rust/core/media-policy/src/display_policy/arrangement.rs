@@ -331,6 +331,58 @@ pub fn switched_back_on(before: &[Node], applied: &[Node], active: &[String]) ->
         .collect()
 }
 
+/// A display on now, as the heartbeat reads it for [`switched_back_on_at`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnNow {
+    pub device_id: String,
+    /// The connector the monitor is on (its device instance), when it could be read.
+    pub port: Option<String>,
+    /// Another maker's monitor, not a virtual display.
+    pub physical: bool,
+}
+
+/// [`switched_back_on`] for displays that can come back as another display. A monitor
+/// the layout switched off can re-read with another EDID on the same connector once its
+/// signal is off, and so come back as another device id: one on the connector (`ports`:
+/// device id and connector, as recorded when the stream laid the displays out) of a
+/// display the layout switched off counts as that display. Under the exclusive layout,
+/// which has only the streams' displays on, a physical monitor that was not connected
+/// before the stream counts too: Windows can recall a layout with it on, and primary,
+/// once it arrives. Another client's virtual display on its way in still does not.
+/// Returns the device ids the displays are on under now.
+pub fn switched_back_on_at(
+    arrangement: Arrangement,
+    before: &[Node],
+    applied: &[Node],
+    active: &[OnNow],
+    ports: &[(String, String)],
+) -> Vec<String> {
+    let port_of = |id: &str| ports.iter().find(|(d, _)| d == id).map(|(_, p)| p.as_str());
+    let back_on =
+        |id: &String| !switched_back_on(before, applied, std::slice::from_ref(id)).is_empty();
+    active
+        .iter()
+        .filter(|on| {
+            if applied.iter().any(|n| n.device_id == on.device_id) {
+                return back_on(&on.device_id);
+            }
+            let stands_for = on
+                .port
+                .as_deref()
+                .and_then(|port| applied.iter().find(|n| port_of(&n.device_id) == Some(port)));
+            match stands_for {
+                Some(node) => back_on(&node.device_id),
+                None => {
+                    arrangement == Arrangement::Exclusive
+                        && on.physical
+                        && !before.iter().any(|b| b.device_id == on.device_id)
+                }
+            }
+        })
+        .map(|on| on.device_id.clone())
+        .collect()
+}
+
 /// Whether Windows recalled a saved layout over the displays a stream leaves on,
 /// as it can when a virtual display arrives or leaves: the database entry for those
 /// displays can have one of them off, at another mode, or (`keeps_primary`) no
