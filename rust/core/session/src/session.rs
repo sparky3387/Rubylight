@@ -180,6 +180,47 @@ impl Drop for OutputWriteGuard<'_> {
     }
 }
 
+/// `/launch` and `/resume` parameter a client sends to hear [`SESSION_SWITCH_TERMINATION`]
+/// (`rlSessionSwitch=1`; Nightjar's `rubylight_protocol::session_switch`).
+pub const SESSION_SWITCH_LAUNCH_PARAMETER: &str = "rlSessionSwitch";
+/// The 0x0109 termination reason for a host restarting because Windows switched or ended its
+/// console session: the client reconnects to the next host and starts its game again.
+pub const SESSION_SWITCH_TERMINATION: u32 = 0x8003_0124;
+
+/// Set once this host is shutting down because Windows switched or ended its console session.
+static SESSION_SWITCHING: AtomicBool = AtomicBool::new(false);
+
+/// The host shuts down because Windows moved the console to another session or logs this one
+/// off: the service starts the next session's host, and clients that asked hear so.
+pub fn note_session_switch() {
+    SESSION_SWITCHING.store(true, Ordering::Release);
+}
+
+/// Whether [`note_session_switch`] was called.
+pub fn session_switching() -> bool {
+    SESSION_SWITCHING.load(Ordering::Acquire)
+}
+
+/// The 0x0109 reason a stream's client hears ([`Session::termination_reason`]). A host
+/// restarting for a session switch tells a client that asked so before any failure: a stream
+/// that failed because Windows took its display away with the session still comes back.
+fn termination_reason_for(
+    switching: bool,
+    asked_for_switch: bool,
+    failed: bool,
+    encoder_failed: bool,
+) -> u32 {
+    if switching && asked_for_switch {
+        SESSION_SWITCH_TERMINATION
+    } else if !failed {
+        0x8003_0023
+    } else if encoder_failed {
+        0x800E_9403
+    } else {
+        0x8000_4005
+    }
+}
+
 pub struct Session<P = (), A = ()> {
     pub encoder: std::sync::RwLock<String>,
     pub capture_warnings: std::sync::RwLock<Arc<Warnings>>,
@@ -810,15 +851,21 @@ impl<P, A> Session<P, A> {
     /// quietly on 0x80030023 (the host closed the stream) and shows an error
     /// with the code otherwise: 0x800E9403 is moonlight-common-c's
     /// `ML_ERROR_FRAME_CONVERSION`, for which stock Moonlight suggests
-    /// encoder settings; 0x80004005 is the generic failure HRESULT.
+    /// encoder settings; 0x80004005 is the generic failure HRESULT. A host
+    /// restarting for a Windows session switch ([`note_session_switch`])
+    /// tells a client that asked with `rlSessionSwitch=1` so with
+    /// [`SESSION_SWITCH_TERMINATION`]: it reconnects to the next host and
+    /// starts its game again.
     pub fn termination_reason(&self) -> u32 {
-        if !self.failed() {
-            0x8003_0023
-        } else if self.encoder_failed.load(Ordering::Acquire) {
-            0x800E_9403
-        } else {
-            0x8000_4005
-        }
+        termination_reason_for(
+            session_switching(),
+            self.launch
+                .options
+                .get(SESSION_SWITCH_LAUNCH_PARAMETER)
+                .is_some_and(|value| value == "1"),
+            self.failed(),
+            self.encoder_failed.load(Ordering::Acquire),
+        )
     }
     /// The encoder's bitrate for the next frame. With a client-chosen FEC
     /// share F, video and parity together fit the video budget: the encoder

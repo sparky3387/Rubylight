@@ -27,6 +27,9 @@ pub mod termination {
     pub const FRAME_CONVERSION: i32 = -104;
     /// The host disconnected or went silent past the peer timeout, without a reason.
     pub const DISCONNECTED: i32 = -1;
+    /// The host restarts because Windows switched or ended its console session
+    /// ([`rubylight_protocol::session_switch`]): the stream comes back, its game started again.
+    pub const SESSION_SWITCH: i32 = nightjar_policy::recovery::SESSION_SWITCH;
 }
 
 /// Size of the `DS_EFFECT` payload of each trigger.
@@ -388,6 +391,7 @@ pub fn termination_error(payload: &[u8], saw_frame: bool) -> Option<i32> {
             0x800e_9403 => termination::FRAME_CONVERSION,
             0x800e_9302 => termination::PROTECTED_CONTENT,
             0x8003_0023 => intended,
+            rubylight_protocol::session_switch::TERMINATION => termination::SESSION_SWITCH,
             other => other as i32,
         })
     } else if payload.len() >= 2 {

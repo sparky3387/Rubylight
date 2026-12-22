@@ -344,6 +344,12 @@ impl HostCapabilities {
         self.is_legacy_rubylight_evidence()
     }
 
+    /// Whether to ask the host to say when it restarts for a Windows session switch
+    /// (`rlSessionSwitch=1`, `rubylight_protocol::session_switch`): a Rubylight host.
+    pub fn takes_session_switch_query(&self) -> bool {
+        self.is_legacy_rubylight_evidence()
+    }
+
     /// Supported or not known yet: for behavior that does no harm on a host without it.
     pub fn may_have(&self, feature: Feature) -> bool {
         !matches!(self.availability(feature), Availability::Unsupported(_))

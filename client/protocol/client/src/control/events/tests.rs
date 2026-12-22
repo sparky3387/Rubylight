@@ -1,6 +1,13 @@
 use super::*;
 
 #[test]
+fn a_host_restarting_for_a_session_switch_says_so_before_or_after_the_first_frame() {
+    let reason = rubylight_protocol::session_switch::TERMINATION.to_be_bytes();
+    assert_eq!(termination_error(&reason, true), Some(termination::SESSION_SWITCH));
+    assert_eq!(termination_error(&reason, false), Some(termination::SESSION_SWITCH));
+}
+
+#[test]
 fn termination_codes_map_like_the_c() {
     assert_eq!(
         termination_error(&0x8003_0023u32.to_be_bytes(), true),

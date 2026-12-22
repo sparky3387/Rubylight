@@ -1,0 +1,2 @@
+# Session switch
+- **A stream comes back after Windows switches sessions.** Signing in from "I forgot my PIN", or switching user, restarts the host in the new session. The host now tells Nightjar it is restarting for that switch, and Nightjar reconnects and starts the game again instead of ending the stream (about 6 s from the sign-in to the picture on an Android TV). Stock Moonlight clients hear the usual reason, as before.

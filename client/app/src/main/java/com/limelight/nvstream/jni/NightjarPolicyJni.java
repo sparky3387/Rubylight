@@ -199,6 +199,8 @@ public final class NightjarPolicyJni {
     public static native long recoveryTripConnectedBefore(int attempts, long connectedForMs);
     public static native boolean recoveryRecoversTermination(int code, boolean videoStarted);
     public static native boolean recoveryTransientTermination(int code);
+    /** The recovery after a stream that ended with {@code code} may start its game again (a Windows session switch). */
+    public static native boolean recoveryRelaunchesAfter(int code);
     public static native boolean recoveryTransportTermination(int code);
     public static native boolean recoveryTransientStartup(String stage, int portFlags, int error);
     public static native boolean recoveryReconnectsAtOnce(boolean cannotContinue, boolean metered, boolean mobileAllowed,

@@ -712,6 +712,11 @@ async fn run_logged(
                 close_app = ending.close_app,
                 "Windows is ending the session; the host shuts down and tells its clients"
             );
+            if ending.logoff {
+                // A sign-out, not the PC shutting down: the service starts the next session's
+                // host, so clients that can come back to it hear so.
+                butterpollo_session::session::note_session_switch();
+            }
             if !session_end.ended(session_end::WAIT) {
                 tracing::warn!(
                     "the clients had not been told or displays restored when the session's end went on"
@@ -778,6 +783,20 @@ async fn run_logged(
     // Clients hear the host stop before its sockets close: the control worker sends the USB
     // detaches and the 0x0109 termination through the path a normal stop uses, within what is
     // left of a second. What it could not tell then ends with the process, as before.
+    // The service stops the host when Windows moves the console to another session (signing
+    // in from "I forgot my PIN", switching user): clients that asked hear the host restarts
+    // for it, so they come back to the next one and start their game again.
+    if let Ok(own) = butterpollo_win_io::process::current_session() {
+        let console = butterpollo_win_io::process::console_session();
+        if own != console {
+            butterpollo_session::session::note_session_switch();
+        }
+    }
+    if butterpollo_session::session::session_switching() {
+        tracing::info!(
+            "the host restarts for a Windows session switch; clients that asked reconnect to the next host and start their game again"
+        );
+    }
     match media.clients_told_of_shutdown(left(session_end::CLIENTS_WAIT)) {
         Some((clients, elapsed_ms)) => {
             tracing::info!(clients, elapsed_ms, "shutdown: clients told")

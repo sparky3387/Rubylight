@@ -8,6 +8,7 @@ mod lifecycle;
 mod link_rate;
 mod pacing;
 mod registry;
+mod session_switch;
 
 fn fec_report(frame: u32, received_data: u16, received_parity: u16) -> [u8; 21] {
     // Ten data and two parity packets at 20 %, one block.

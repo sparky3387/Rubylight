@@ -180,6 +180,7 @@ final class GameTerminationFlow {
             }
             if (keepRecoveryMediaFailure) game.getIntent().putExtra(Game.EXTRA_RECOVERY_MEDIA_FAILURE, true);
             game.recoveryBudgetExhausted = false;
+            game.streamRecovery.noteTermination(errorCode);
             if (transientFailure && game.streamRecovery.tryAutomaticRecovery()) return;
             final boolean recoveryExhausted = transientFailure && game.recoveryBudgetExhausted;
             final NvConnection connection = game.conn;

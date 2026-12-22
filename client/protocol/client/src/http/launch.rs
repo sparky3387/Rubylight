@@ -473,6 +473,14 @@ impl LaunchRequest {
                 u8::from(self.confirm_replace)
             ));
         }
+        if self.role == AppRole::Stream && caps.takes_session_switch_query() {
+            // A Rubylight host restarting for a Windows session switch says so, and the stream
+            // comes back with its game ([`rubylight_protocol::session_switch`]).
+            q.push_str(&format!(
+                "&{}=1",
+                rubylight_protocol::session_switch::LAUNCH_PARAMETER
+            ));
+        }
         if let Some(fec) = self.fec.filter(|_| caps.has(Feature::ClientFec)) {
             q.push_str(&format!("&{LAUNCH_PARAMETER}={}", fec.as_param()));
         }

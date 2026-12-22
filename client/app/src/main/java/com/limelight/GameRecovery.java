@@ -42,6 +42,14 @@ final class GameRecovery {
 
     private static final String EXTRA_RECOVERY_ATTEMPTS = "RecoveryAttempts";
 
+    // This recovery chain began when the PC's host restarted for a Windows session switch: its
+    // starts may launch the stream's game again (Windows ended it with the old session), not
+    // only resume it. Carried by every attempt of the chain until one shows video.
+    private static final String EXTRA_RECOVERY_RELAUNCH = "rubylight.recoveryRelaunch";
+
+    // The stream that just ended did so for a Windows session switch on the PC (noteTermination).
+    private boolean endedForSessionSwitch;
+
     private boolean reconnectResumesOnly;
 
     private static final String EXTRA_RECOVERY_STARTED = "RecoveryStarted";
@@ -292,6 +300,8 @@ final class GameRecovery {
     }
 
     boolean isResumeOnlyStream() {
+        // After a Windows session switch the game is usually gone with the old session: start it again.
+        if (game.getIntent().getBooleanExtra(EXTRA_RECOVERY_RELAUNCH, false)) return false;
         return NightjarPolicyJni.recoveryIsResumeOnly(
                 game.getIntent().getIntExtra(EXTRA_RECOVERY_ATTEMPTS, 0),
                 isTripResume(),
@@ -507,6 +517,25 @@ final class GameRecovery {
         return tryAutomaticRecovery(packedOff, false);
     }
 
+    /** The stream ended with {@code errorCode}: whether its recovery may start the game again (a Windows session switch). */
+    void noteTermination(int errorCode) {
+        endedForSessionSwitch = NightjarPolicyJni.recoveryRelaunchesAfter(errorCode);
+        if (endedForSessionSwitch) LimeLog.info("The PC's host restarts for a Windows session switch: the stream reconnects and starts its game again");
+    }
+
+    /**
+     * Whether the next recovery start may launch the game: this stream ended for a session switch, or it is an
+     * attempt of such a chain that has not shown video itself.
+     */
+    private boolean relaunchesNext() {
+        // This screen's own decoder: videoStarted() also reads the chain's mark that an earlier
+        // screen had video, which every attempt after the first carries.
+        MediaCodecDecoderRenderer renderer = game.decoderRenderer;
+        boolean ownVideo = renderer != null && renderer.hasReceivedVideo();
+        return endedForSessionSwitch
+                || (game.getIntent().getBooleanExtra(EXTRA_RECOVERY_RELAUNCH, false) && !ownVideo);
+    }
+
     /** {@code immediate}: no delay before the attempt (it still spends one); a network came back. */
     boolean tryAutomaticRecovery(boolean packedOff, boolean immediate) {
         if (game.prefConfig == null || (!packedOff && !game.prefConfig.autoReconnect) || game.displayedFailureDialog ||
@@ -533,6 +562,8 @@ final class GameRecovery {
         putSessionBitrate(retry, true);
         // Only a drop after video marks the chain; a restart before it (packed chroma) carries what it had.
         if (videoStarted()) retry.putExtra(EXTRA_RECOVERY_VIDEO, true);
+        if (relaunchesNext()) retry.putExtra(EXTRA_RECOVERY_RELAUNCH, true);
+        else retry.removeExtra(EXTRA_RECOVERY_RELAUNCH);
         return queueAutomaticRecovery(retry, packedOff, false, immediate);
     }
 

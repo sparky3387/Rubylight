@@ -217,10 +217,23 @@ pub fn can_remember_resume(
         && !control_action
 }
 
-/// Native media timeouts and transport errors. Graceful (0), protected content (-103),
-/// conversion (-104) and unrecognized host errors never retry.
+/// The host restarts because Windows switched or ended its console session (`rlSessionSwitch`,
+/// host reason 0x80030124): the stream reconnects once the new host answers, and may start its
+/// game again ([`relaunches_after`]).
+pub const SESSION_SWITCH: i32 = -110;
+
+/// Native media timeouts, transport errors and a host restarting for a Windows session switch.
+/// Graceful (0), protected content (-103), conversion (-104) and unrecognized host errors never
+/// retry.
 pub fn transient_termination(code: i32) -> bool {
-    matches!(code, -102..=-100) || transport_termination(code)
+    matches!(code, -102..=-100) || code == SESSION_SWITCH || transport_termination(code)
+}
+
+/// Whether the recovery after a stream that ended with `code` may start the stream's game again
+/// instead of only resuming it: Windows ended the game with its session, not the player, so
+/// starting it again in the new session carries on what they were doing.
+pub fn relaunches_after(code: i32) -> bool {
+    code == SESSION_SWITCH
 }
 
 /// Whether a stream that ended with `code` reconnects on its own: a [`transient_termination`]
@@ -562,6 +575,24 @@ impl Subject for TracedRouteWait {
             "unreachable_checks" => Args::new(args, 0).map(|_| wait.unreachable_checks().into()),
             _ => Err(format!("unknown method {method}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod session_switch_tests {
+    use super::*;
+
+    #[test]
+    fn a_session_switch_reconnects_and_may_start_the_game_again() {
+        assert!(transient_termination(SESSION_SWITCH));
+        assert!(recovers_termination(SESSION_SWITCH, true));
+        assert!(!recovers_termination(SESSION_SWITCH, false), "no video: a failed start");
+        assert!(relaunches_after(SESSION_SWITCH));
+        // Every other ending only resumes: a recovery never starts a game the player left.
+        for code in [0, -1, -100, -101, -102, -103, -104, -108, 10054] {
+            assert!(!relaunches_after(code), "{code}");
+        }
+        assert!(!transport_termination(SESSION_SWITCH), "the host said why: not a lost connection");
     }
 }
 

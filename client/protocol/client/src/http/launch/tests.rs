@@ -166,7 +166,7 @@ fn rubylight_launch_with_every_extension() {
                  &clientHdrCapSupportedFlagsInUint32=0&clientHdrCapMetaDataId=NV_STATIC_METADATA_TYPE_1\
                  &clientHdrCapDisplayData=0x0x0x0x0x0x0x0x0x0x0&localAudioPlayMode=1\
                  &surroundAudioInfo=104792072&rlControllers=0:dualsense&remoteControllersBitmap=3&gcmap=3\
-                 &psmap=0&gcpersist=1&rlConfirmReplace=0&corever=1"
+                 &psmap=0&gcpersist=1&rlConfirmReplace=0&rlSessionSwitch=1&corever=1"
         )
     );
     assert_eq!(request.stream_frame_rate_millihz(&rubylight(), 60), 59_940);
@@ -421,7 +421,7 @@ fn only_a_rubylight_host_hears_whether_the_launch_confirms_the_replace() {
     };
     let plain = request().query(&rubylight(), false);
     assert!(
-        plain.contains("&gcpersist=0&rlConfirmReplace=0&corever=1"),
+        plain.contains("&gcpersist=0&rlConfirmReplace=0&rlSessionSwitch=1&corever=1"),
         "{plain}"
     );
     assert_eq!(

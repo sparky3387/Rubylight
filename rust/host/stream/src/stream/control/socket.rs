@@ -345,6 +345,13 @@ pub(super) fn tell_client_stopping(
     }
     // Before the client hears it: it asks `/serverinfo` for the reason then.
     h.record_failure(s);
+    // A stream that ends as Windows moves the console to another session (its display goes
+    // first, before the service stops the host) hears that the host restarts for it.
+    if let Ok(own) = butterpollo_win_io::process::current_session()
+        && own != butterpollo_win_io::process::console_session()
+    {
+        butterpollo_session::session::note_session_switch();
+    }
     let reason = s.termination_reason();
     let told = if let Ok(message) = p.encrypt(s, 0x0109, &reason.to_be_bytes()) {
         let peer = host.peer_mut(peer_id);

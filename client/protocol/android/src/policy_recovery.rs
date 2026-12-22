@@ -163,6 +163,15 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_recover
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_recoveryRelaunchesAfter(
+    _: JNIEnv,
+    _: JClass,
+    code: jint,
+) -> jboolean {
+    jbool(recovery::relaunches_after(code))
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_recoveryTransportTermination(
     _: JNIEnv,
     _: JClass,
