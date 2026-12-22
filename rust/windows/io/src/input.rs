@@ -32,6 +32,7 @@ mod gamepad_backend;
 mod gamepad_thread;
 mod gamepads;
 mod keyboard_mouse;
+mod keyboard_scale;
 mod lock_curtain;
 mod steam_deck_pad;
 mod switch2_pad;

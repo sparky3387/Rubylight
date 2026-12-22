@@ -108,6 +108,13 @@ pub(super) fn raise_sign_in_before_plug() {
     );
 }
 
+/// Whether the sign-in screen is in front where input goes now: a touch keyboard started now
+/// serves it in full (the gamepad PIN numpad among it).
+#[cfg(windows)]
+pub(super) fn sign_in_in_front() -> bool {
+    look() == Front::SignIn
+}
+
 /// What is in front where input goes now.
 #[cfg(windows)]
 fn look() -> Front {

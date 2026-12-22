@@ -630,6 +630,17 @@ impl Gamepads {
         if self.active.is_empty() {
             // The sign-in screen's touch keyboard starts with the first controller.
             crate::input::lock_curtain::raise_sign_in_before_plug();
+            // One already running at another scale would serve this stream instead; once it is
+            // gone, Windows starts a fresh one with this controller.
+            let replaced = crate::input::keyboard_scale::replace_stale_keyboard();
+            // It takes its scale from the primary display, which may still be moving to the stream.
+            crate::input::keyboard_scale::wait_before_plug();
+            // One this controller starts with something else in front is replaced once the
+            // sign-in screen is.
+            crate::input::keyboard_scale::note_first_plug();
+            if let Some(replaced) = replaced {
+                crate::input::keyboard_scale::report_fresh_keyboard(replaced);
+            }
         }
         if self.ensure_dualsense(id)? {
             return Ok(());
