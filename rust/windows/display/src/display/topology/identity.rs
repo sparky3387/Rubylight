@@ -139,6 +139,15 @@ pub(in super::super) fn is_rubylight_monitor(path: &str) -> bool {
 pub(in super::super) fn is_physical_monitor(path: &str) -> bool {
     path_parts(path).is_some() && !is_rubylight_monitor(path)
 }
+/// The connector a monitor device path names, lowercased: its device instance,
+/// `5&39e0f021&0&uid37121` in `\\?\DISPLAY#GSM76E4#5&39e0f021&0&UID37121#{guid}`. A
+/// monitor that re-reads with another EDID once its signal is off (`GSM5AE2`) is another
+/// device id but the same connector.
+pub(in super::super) fn monitor_port(path: &str) -> Option<String> {
+    path_parts(path)
+        .map(|(_, instance)| instance.to_ascii_lowercase())
+        .filter(|port| !port.is_empty())
+}
 static IDS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::BTreeMap<String, (Instant, String)>>,
 > = std::sync::LazyLock::new(Default::default);
@@ -241,6 +250,18 @@ pub fn edid_refresh(hint: &str, targets: &[u32]) -> Result<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_monitors_two_identities_share_its_connector() {
+        let a = r"\\?\DISPLAY#GSM76E4#5&39e0f021&0&UID37121#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        let b = r"\\?\DISPLAY#GSM5AE2#5&39e0f021&0&UID37121#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        let other =
+            r"\\?\DISPLAY#GSM76E4#5&39e0f021&0&UID41217#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        assert_eq!(monitor_port(a).as_deref(), Some("5&39e0f021&0&uid37121"));
+        assert_eq!(monitor_port(a), monitor_port(b));
+        assert_ne!(monitor_port(a), monitor_port(other));
+        assert_eq!(monitor_port(""), None);
+    }
 
     #[test]
     fn monitor_id_releases_global_cache_lock_before_probing_and_caches_hit() {

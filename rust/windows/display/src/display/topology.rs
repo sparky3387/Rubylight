@@ -13,6 +13,7 @@ pub use identity::edid_refresh;
 use identity::monitor_id;
 pub(super) use identity::{
     Route, is_physical_monitor, is_rubylight_monitor, is_virtual_monitor, monitor_edid,
+    monitor_port,
 };
 pub(super) use routes::activate_target;
 #[cfg(test)]
@@ -743,8 +744,16 @@ impl Topology {
     /// every name could be read: `monitors` leaves out a path whose name it cannot read.
     pub(super) fn device_ids(
         &self,
-        mut device_info: impl FnMut(&mut DISPLAYCONFIG_DEVICE_INFO_HEADER) -> i32,
+        device_info: impl FnMut(&mut DISPLAYCONFIG_DEVICE_INFO_HEADER) -> i32,
     ) -> (Vec<String>, bool) {
+        let (paths, complete) = self.device_paths(device_info);
+        (paths.into_iter().map(|(id, _)| id).collect(), complete)
+    }
+    /// [`Self::device_ids`] with each monitor's device path.
+    pub(super) fn device_paths(
+        &self,
+        mut device_info: impl FnMut(&mut DISPLAYCONFIG_DEVICE_INFO_HEADER) -> i32,
+    ) -> (Vec<(String, String)>, bool) {
         let mut targets = std::collections::BTreeSet::new();
         let mut complete = true;
         let ids = self
@@ -779,7 +788,10 @@ impl Topology {
                 let read =
                     device_info(&mut source.header) == 0 && device_info(&mut target.header) == 0;
                 complete &= read;
-                read.then(|| monitor_id(&wide(&target.monitorDevicePath)))
+                read.then(|| {
+                    let path = wide(&target.monitorDevicePath);
+                    (monitor_id(&path), path)
+                })
             })
             .collect();
         (ids, complete)
@@ -849,6 +861,49 @@ pub fn active_device_ids() -> Result<Vec<String>> {
         || {
             // SAFETY: Topology::device_ids supplies a live source- or target-name structure with a matching header type and size.
             Ok(topology.device_ids(|header| unsafe { DisplayConfigGetDeviceInfo(header) }))
+        },
+    )
+}
+/// The monitors Windows shows now as the layout heartbeat compares them: device id,
+/// connector and whether it is another maker's monitor. Asked only when a display the
+/// layout does not know is on, and kept like [`active_device_ids`].
+pub fn active_displays_on_now() -> Result<Vec<butterpollo_media_policy::display_policy::OnNow>> {
+    type Routes = Vec<(u32, i32, u32, u32)>;
+    type OnNow = butterpollo_media_policy::display_policy::OnNow;
+    static KEPT: std::sync::Mutex<Option<Kept<Routes, Vec<OnNow>>>> = std::sync::Mutex::new(None);
+    let topology = Topology::query()?;
+    let routes: Routes = topology
+        .paths
+        .iter()
+        .map(|p| {
+            (
+                p.targetInfo.adapterId.LowPart,
+                p.targetInfo.adapterId.HighPart,
+                p.targetInfo.id,
+                p.sourceInfo.id,
+            )
+        })
+        .collect();
+    kept_or(
+        &mut KEPT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        routes,
+        Instant::now(),
+        ACTIVE_IDS_KEPT,
+        || {
+            // SAFETY: Topology::device_paths supplies a live source- or target-name structure with a matching header type and size.
+            let (paths, complete) =
+                topology.device_paths(|header| unsafe { DisplayConfigGetDeviceInfo(header) });
+            let on_now = paths
+                .into_iter()
+                .map(|(device_id, path)| OnNow {
+                    device_id,
+                    port: monitor_port(&path),
+                    physical: is_physical_monitor(&path),
+                })
+                .collect();
+            Ok((on_now, complete))
         },
     )
 }

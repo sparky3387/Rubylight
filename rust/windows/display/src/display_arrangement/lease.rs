@@ -5,10 +5,10 @@ use super::{
     apply, beside_the_streams, connected, disabled_original_displays, display_left,
     displays_to_watch, ensure_desktop_origin, first_baseline, first_layout, forget_saved_layout,
     joins_a_cut_watch, lay_out_after_wake, layout_matches_current, left_as_applied, note_device,
-    owner_target_slot, persist, physical_displays, recall_to_undo, reconcile_committed_positions,
-    release_owner, remembered, remove_added_owner, repair_saves, settle_layout, settled,
-    start_left_watch, start_post_unplug_watch, start_wake_watch, state, switch_off_strays,
-    unchanged, undo_recall_after_departure, wake_follow,
+    note_ports, owner_target_slot, persist, physical_displays, recall_to_undo,
+    reconcile_committed_positions, release_owner, remembered, remove_added_owner, repair_saves,
+    settle_layout, settled, start_left_watch, start_post_unplug_watch, start_wake_watch, state,
+    switch_off_strays, unchanged, undo_recall_after_departure, wake_follow,
 };
 use crate::display::{Snapshot, Topology};
 use anyhow::Result;
@@ -92,6 +92,7 @@ impl Lease {
         let mut state = crate::lock_unpoisoned(state());
         let target_id = target.device_id.clone();
         note_device(&mut state, &target_id, device);
+        note_ports(&mut state, &monitors);
         let retained: Vec<_> = monitors
             .iter()
             .filter(|m| retained.contains(&m.display_name) || retained.contains(&m.device_id))
@@ -435,19 +436,38 @@ impl Lease {
     /// back on, such as when an exclusive-fullscreen game loses focus and
     /// Windows recalls its saved layout for the connected displays. Also
     /// report whether saving that layout hit a display device failure.
+    ///
+    /// A display the layout does not know can be one of its own back under another device
+    /// id (a monitor that re-read with another EDID while the layout had it off), or
+    /// under the exclusive layout a monitor that arrived during the stream: those are told
+    /// apart by where they are connected (`switched_back_on_at`), read only while one is
+    /// on. The ids returned are the ones the displays are on under now.
     pub fn switched_back_on(&self) -> Result<(Vec<String>, bool)> {
+        use butterpollo_media_policy::display_policy::{switched_back_on, switched_back_on_at};
         // Four times a second for each stream: the lean read, not `monitors`.
         let active = crate::display::active_device_ids()?;
         let state = crate::lock_unpoisoned(state());
         let Some(before) = &state.before else {
             return Ok((Vec::new(), false));
         };
-        let displays = butterpollo_media_policy::display_policy::switched_back_on(
-            &before.nodes,
-            &state.applied,
-            &active,
-        );
-        Ok((displays, state.save_device_failed))
+        let known = |id: &String| state.applied.iter().any(|n| n.device_id == *id);
+        if active.iter().all(known) {
+            return Ok((
+                switched_back_on(&before.nodes, &state.applied, &active),
+                state.save_device_failed,
+            ));
+        }
+        let on_now = crate::display::active_displays_on_now()?;
+        Ok((
+            switched_back_on_at(
+                state.arrangement.unwrap_or(self.arrangement),
+                &before.nodes,
+                &state.applied,
+                &on_now,
+                &state.ports,
+            ),
+            state.save_device_failed,
+        ))
     }
     /// Reapply the stream layout after an owned VDD is recreated, retaining the
     /// original restoration snapshot and recovery journal.
@@ -475,6 +495,7 @@ impl Lease {
             }
             *owned = target.device_id.clone();
         }
+        note_ports(&mut state, &monitors);
         for id in monitors
             .iter()
             .filter(|m| retained.contains(&m.display_name) || retained.contains(&m.device_id))
@@ -675,6 +696,7 @@ impl Drop for Lease {
         state.arrangement = None;
         state.retained.clear();
         state.following = None;
+        state.ports.clear();
         drop(state);
         // Issue #129: the windows again once apps and Windows settled, on its own thread,
         // after the stream's display is gone: `remains` goes with this lease, or with the

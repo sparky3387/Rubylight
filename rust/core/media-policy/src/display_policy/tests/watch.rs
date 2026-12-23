@@ -394,6 +394,243 @@ fn a_display_the_exclusive_layout_switched_off_is_put_back_off_after_it_settles(
     assert!(watch.due(at(3500)));
 }
 
+fn on_now(id: &str, port: Option<&str>, physical: bool) -> super::OnNow {
+    super::OnNow {
+        device_id: id.into(),
+        port: port.map(Into::into),
+        physical,
+    }
+}
+
+#[test]
+fn a_monitor_back_under_another_identity_on_the_same_connector_is_switched_off_again() {
+    use super::switched_back_on_at;
+    // A monitor on before the stream as one EDID ("monitor-a"). The exclusive layout
+    // switches it off; with its signal off it re-reads as another EDID ("monitor-b") on
+    // the same port, and then Windows lights it again.
+    let before = vec![node("monitor-a", 0)];
+    let applied = Arrangement::Exclusive
+        .compose(&[node("monitor-a", 0), node("vdd", 3440)], "vdd", &[])
+        .unwrap();
+    let ports = vec![
+        ("monitor-a".to_string(), "5&39e0f021&0&uid37121".to_string()),
+        ("vdd".to_string(), "1&28a6823a&0&uid269".to_string()),
+    ];
+    let active = [
+        on_now("vdd", Some("1&28a6823a&0&uid269"), false),
+        on_now("monitor-b", Some("5&39e0f021&0&uid37121"), true),
+    ];
+    assert!(switched_back_on(&before, &applied, &["vdd".into(), "monitor-b".into()]).is_empty());
+    for arrangement in [Arrangement::Exclusive, Arrangement::Primary] {
+        assert_eq!(
+            switched_back_on_at(arrangement, &before, &applied, &active, &ports),
+            ["monitor-b"]
+        );
+    }
+    // Back under the identity the layout knows: as before.
+    let known = [on_now("vdd", None, false), on_now("monitor-a", None, true)];
+    assert_eq!(
+        switched_back_on_at(Arrangement::Exclusive, &before, &applied, &known, &ports),
+        ["monitor-a"]
+    );
+    // Only the stream's display on: nothing to put back.
+    assert!(
+        switched_back_on_at(
+            Arrangement::Exclusive,
+            &before,
+            &applied,
+            &active[..1],
+            &ports
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn the_exclusive_layout_switches_off_a_monitor_that_arrived_during_the_stream() {
+    use super::switched_back_on_at;
+    // The monitor was off the bus when the stream laid out (a display that drops
+    // off when it powers down), so the layout never had it.
+    let before = vec![node("vdd", 0)];
+    let applied = Arrangement::Exclusive
+        .compose(&[node("vdd", 0)], "vdd", &[])
+        .unwrap();
+    let ports = vec![("vdd".to_string(), "1&28a6823a&0&uid269".to_string())];
+    let active = [
+        on_now("vdd", Some("1&28a6823a&0&uid269"), false),
+        on_now("monitor", Some("5&39e0f021&0&uid37121"), true),
+    ];
+    assert_eq!(
+        switched_back_on_at(Arrangement::Exclusive, &before, &applied, &active, &ports),
+        ["monitor"]
+    );
+    // Layouts that leave the user's displays on leave it on too.
+    assert!(
+        switched_back_on_at(Arrangement::Extended, &before, &applied, &active, &ports).is_empty()
+    );
+    // Another client's virtual display on its way in is no such monitor.
+    let guest = [
+        on_now("vdd", Some("1&28a6823a&0&uid269"), false),
+        on_now("vdd2", Some("1&28a6823a&0&uid270"), false),
+    ];
+    assert!(
+        switched_back_on_at(Arrangement::Exclusive, &before, &applied, &guest, &ports).is_empty()
+    );
+    // A monitor that was connected but off before the stream is the user's to switch on.
+    let mut tv = node("tv", 1920);
+    tv.active = false;
+    let before = vec![node("vdd", 0), tv.clone()];
+    let applied = Arrangement::Exclusive
+        .compose(&[node("vdd", 0), tv], "vdd", &[])
+        .unwrap();
+    let active = [on_now("vdd", None, false), on_now("tv", None, true)];
+    assert!(
+        switched_back_on_at(Arrangement::Exclusive, &before, &applied, &active, &ports).is_empty()
+    );
+}
+
+/// A DisplayPort monitor whose EDID depends on its signal: in use it keeps one EDID
+/// (10-bit). Once its signal is off, as when the exclusive layout switches it off, it
+/// drops off the bus and re-reads as another (8-bit): same panel, connector and modes,
+/// but another product code, and so another host device id. The ids are modelled on the
+/// monitor this was found on, an LG ULTRAWIDE (GSM76E4 / GSM5AE2).
+struct TwoIdentityMonitor {
+    /// The connector's instance segment, as `Monitor::port` reads it.
+    port: &'static str,
+    /// Device id under the identity Windows laid it out as.
+    in_use_id: String,
+    /// Device id under the identity it re-reads as once its signal is off.
+    signal_off_id: String,
+}
+
+impl TwoIdentityMonitor {
+    fn displayport() -> Self {
+        let instance = "5&39e0f021&0&UID37121";
+        // The two EDIDs differ in the product code (bytes 10-11) and the bit depth
+        // (byte 20: DisplayPort, 10 or 8 bits per colour).
+        let edid = |product: u16, input: u8| {
+            let mut edid = vec![0u8; 128];
+            edid[..8].copy_from_slice(&[0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00]);
+            edid[8..10].copy_from_slice(&[0x1E, 0x6D]); // GSM
+            edid[10..12].copy_from_slice(&product.to_le_bytes());
+            edid[20] = input;
+            edid
+        };
+        Self {
+            port: "5&39e0f021&0&uid37121",
+            in_use_id: super::legacy_device_id(
+                r"\\?\DISPLAY#GSM76E4#5&39e0f021&0&UID37121",
+                Some(instance),
+                &edid(0x76E4, 0xB5),
+            ),
+            signal_off_id: super::legacy_device_id(
+                r"\\?\DISPLAY#GSM5AE2#5&39e0f021&0&UID37121",
+                Some(instance),
+                &edid(0x5AE2, 0xA5),
+            ),
+        }
+    }
+}
+
+/// Runs the host's layout watch over `looks` (what Windows has on at each 250 ms look, as
+/// `active_displays_on_now` reports it) and returns the displays it put back off, in order.
+/// A display it put back off stays off for the looks after (the reapply switched it off).
+fn watch_puts_back(
+    arrangement: Arrangement,
+    before: &[Node],
+    applied: &[Node],
+    ports: &[(String, String)],
+    looks: &[Vec<super::OnNow>],
+) -> Vec<Vec<String>> {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let mut watch = LayoutWatch::default();
+    let mut reapplied: Vec<Vec<String>> = Vec::new();
+    for (i, active) in looks.iter().enumerate() {
+        let now = start + Duration::from_millis(250 * i as u64);
+        if !watch.due(now) {
+            continue;
+        }
+        let active: Vec<_> = active
+            .iter()
+            .filter(|on| !reapplied.iter().flatten().any(|id| *id == on.device_id))
+            .cloned()
+            .collect();
+        let back = super::switched_back_on_at(arrangement, before, applied, &active, ports);
+        if let LayoutAction::Reapply { displays, .. } = watch.observe(&back, now) {
+            reapplied.push(displays);
+        }
+    }
+    reapplied
+}
+
+#[test]
+fn a_monitor_lit_again_mid_stream_under_its_signal_off_identity_is_switched_off_again() {
+    let monitor = TwoIdentityMonitor::displayport();
+    assert_ne!(
+        monitor.in_use_id, monitor.signal_off_id,
+        "two EDIDs, two device ids"
+    );
+    let vdd = "rby-vdd";
+    let ports = vec![
+        (monitor.in_use_id.clone(), monitor.port.to_string()),
+        (vdd.to_string(), "1&28a6823a&0&uid269".to_string()),
+    ];
+    // Before the stream: the monitor on its own, primary. The exclusive layout switches it
+    // off.
+    let before = vec![node(&monitor.in_use_id, 0)];
+    let applied = Arrangement::Exclusive
+        .compose(&[node(&monitor.in_use_id, 0), node(vdd, 3440)], vdd, &[])
+        .unwrap();
+    let stream_only = vec![on_now(vdd, Some("1&28a6823a&0&uid269"), false)];
+    let mut monitor_back = stream_only.clone();
+    monitor_back.push(on_now(&monitor.signal_off_id, Some(monitor.port), true));
+    // The stream runs with the monitor off and off the bus. Then Windows lights it again,
+    // and it comes back under the EDID it re-read with while its signal was off, and stays
+    // on.
+    let mut looks = vec![stream_only.clone(); 4];
+    looks.extend(vec![monitor_back; 8]);
+    assert_eq!(
+        watch_puts_back(Arrangement::Exclusive, &before, &applied, &ports, &looks),
+        [vec![monitor.signal_off_id.clone()]],
+        "put back off once, under the id it is on as now"
+    );
+    // The identity-blind check this replaces never saw it: the black screen.
+    assert!(
+        switched_back_on(
+            &before,
+            &applied,
+            &[vdd.to_string(), monitor.signal_off_id.clone()]
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn a_monitor_off_the_bus_when_the_stream_laid_out_is_switched_off_when_it_arrives() {
+    let monitor = TwoIdentityMonitor::displayport();
+    let vdd = "rby-vdd";
+    let ports = vec![(vdd.to_string(), "1&28a6823a&0&uid269".to_string())];
+    // The monitor's signal was already off (a power-saving timeout) when the stream laid
+    // out, so it was off the bus and the layout never had it. It arrives a few hundred
+    // milliseconds later.
+    let before = vec![node(vdd, 0)];
+    let applied = Arrangement::Exclusive
+        .compose(&[node(vdd, 0)], vdd, &[])
+        .unwrap();
+    let stream_only = vec![on_now(vdd, Some("1&28a6823a&0&uid269"), false)];
+    let mut monitor_arrived = stream_only.clone();
+    monitor_arrived.push(on_now(&monitor.in_use_id, Some(monitor.port), true));
+    let mut looks = vec![stream_only; 2];
+    looks.extend(vec![monitor_arrived.clone(); 8]);
+    assert_eq!(
+        watch_puts_back(Arrangement::Exclusive, &before, &applied, &ports, &looks),
+        [vec![monitor.in_use_id.clone()]]
+    );
+    // An extended layout leaves the user's displays on, the late one too.
+    assert!(watch_puts_back(Arrangement::Extended, &before, &applied, &ports, &looks).is_empty());
+}
+
 #[test]
 fn a_failed_layout_save_bounds_even_refused_reapplies_for_each_returning_monitor() {
     use std::time::{Duration, Instant};

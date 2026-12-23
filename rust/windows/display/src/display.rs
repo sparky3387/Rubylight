@@ -41,7 +41,8 @@ pub use recovery::{
 pub(crate) use recovery::{restore_was_refused, rotation, set_rotation};
 pub(crate) use topology::basic_monitors;
 pub use topology::{
-    Monitor, Topology, active_device_ids, active_displays, edid_refresh, monitors, shown_primary,
+    Monitor, Topology, active_device_ids, active_displays, active_displays_on_now, edid_refresh,
+    monitors, shown_primary,
 };
 pub use virtual_display::{
     RenderAdapter, RenderResolver, ScaleRule, SizeChange, VirtualDisplay, VirtualOptions,
