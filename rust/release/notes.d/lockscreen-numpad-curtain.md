@@ -1,0 +1,2 @@
+# Gamepad PIN numpad on the sign-in screen
+- **The gamepad PIN numpad now comes up when a stream starts on the lock screen.** Windows starts the sign-in screen's touch keyboard when the first controller plugs in, and if the lock screen's clock-and-picture curtain was in front at that moment the touch keyboard never offered the gamepad numpad until someone signed in. The host now lifts the curtain first and plugs the controller in once the sign-in screen is up.

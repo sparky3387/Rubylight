@@ -33,6 +33,8 @@ mod gamepad_backend;
 mod gamepad_thread;
 mod gamepads;
 mod keyboard_mouse;
+mod keyboard_scale;
+mod lock_curtain;
 mod private_pad;
 mod steam_deck_pad;
 mod switch2_pad;
@@ -85,6 +87,36 @@ const VIRTUAL_BUTTON_FLAG: u32 = 1 << 16;
 /// SendInput, which another injector's thread waited behind: a delayed send holds it
 /// from its update to its send, and a pass's send waits for it. Taken before HELD.
 static SEND_ORDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Tap a Windows virtual-key (press then release) on whichever desktop
+/// currently receives input, following the secure desktop when Windows refuses
+/// — so a SYSTEM host can drive the sign-in screen's credential UI while the
+/// workstation is locked. Runs on a throwaway thread so the secure-desktop
+/// attachment never leaks onto the caller's thread. `vk` is a VIRTUAL_KEY code.
+pub fn tap_key_on_input_desktop(vk: u16) -> bool {
+    std::thread::spawn(move || {
+        let make = |down: bool| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(vk),
+                    dwFlags: if down {
+                        KEYBD_EVENT_FLAGS(0)
+                    } else {
+                        KEYEVENTF_KEYUP
+                    },
+                    ..Default::default()
+                },
+            },
+        };
+        let down_ok = inject(&[make(true)]) == 1;
+        std::thread::sleep(Duration::from_millis(40));
+        let up_ok = inject(&[make(false)]) == 1;
+        down_ok && up_ok
+    })
+    .join()
+    .unwrap_or(false)
+}
 
 pub fn capabilities(config: &butterpollo_config::config::Config) -> u32 {
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};

@@ -299,6 +299,16 @@ pub(super) fn run<P: Pads>(
                 shared.warnings.lock().unwrap().clear(DRIVER_LOST);
             }
             losses.memory = memory;
+            // Pads kept from an earlier stream: the sign-in keyboard they started may have the
+            // scale of another layout.
+            if let Some(pads_now) = &mut pads {
+                pads_now.refresh_sign_in_keyboard();
+            }
+        }
+        // The sign-in screen came to the front with a keyboard started while something else was
+        // (one atomic load when nothing is due).
+        if let Some(pads_now) = &mut pads {
+            pads_now.refresh_due_keyboard();
         }
         if fresh_arrival && (losses.count > 0 || losses.open_failures > 0 || retry.is_some()) {
             // A controller freshly reconnected (e.g. after AFK/idle disconnect):

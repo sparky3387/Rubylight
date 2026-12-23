@@ -200,6 +200,10 @@ const RECREATE_RETRY: Duration = Duration::from_secs(1);
 /// would hold up the client's other controllers for as long.
 const LOST_PAD: u16 = u16::MAX;
 
+/// Between unplugging every pad and plugging them in again to start a fresh sign-in keyboard:
+/// time for Windows to remove their devices, so the first one back counts as the PC's first.
+const KEYBOARD_REFRESH_GAP: Duration = Duration::from_millis(500);
+
 fn retain_usb_pads<T: Send + 'static>(
     pads: &mut BTreeMap<u16, T>,
     active: u16,
@@ -1075,6 +1079,84 @@ impl Gamepads {
             pad.clear_pcm();
         }
         failure.map_or(Ok(()), Err)
+    }
+    /// At a stream's start with these pads still plugged in from before: when the sign-in
+    /// screen's touch keyboard runs at another scale than the stream's (one started on the
+    /// physical monitor while an earlier stream ended, say), ends it and plugs the pads in again,
+    /// so Windows starts a fresh one at the stream's scale. Windows starts that keyboard only
+    /// with the PC's first controller, so every pad goes before any comes back.
+    pub(super) fn refresh_sign_in_keyboard(&mut self) {
+        if self.active.is_empty() {
+            // The first controller's `ensure` replaces a stale keyboard itself.
+            return;
+        }
+        let Some(replaced) = crate::input::keyboard_scale::replace_stale_keyboard() else {
+            return;
+        };
+        self.replug_for_fresh_keyboard(
+            replaced,
+            "plugged the controllers in again so Windows starts the sign-in screen's touch keyboard afresh at the stream's scale",
+        );
+    }
+    /// The sign-in screen came to the front with a keyboard to replace (one started while
+    /// something else was in front): ends it, and with pads plugged in, plugs them in again so
+    /// Windows starts a fresh one that offers the gamepad PIN numpad. Without pads the next
+    /// first controller starts it.
+    pub(super) fn refresh_due_keyboard(&mut self) {
+        if !crate::input::keyboard_scale::take_due() {
+            return;
+        }
+        let Some(replaced) = crate::input::keyboard_scale::end_keyboards_for_sign_in() else {
+            return;
+        };
+        if self.active.is_empty() {
+            return;
+        }
+        self.replug_for_fresh_keyboard(
+            replaced,
+            "plugged the controllers in again with the sign-in screen in front, so Windows starts its touch keyboard afresh with the gamepad PIN numpad",
+        );
+    }
+    /// Unplugs every pad and plugs them in again, so the first one back starts a fresh sign-in
+    /// keyboard after `replaced` was ended.
+    fn replug_for_fresh_keyboard(
+        &mut self,
+        replaced: crate::input::keyboard_scale::Keyboard,
+        done: &'static str,
+    ) {
+        let pads: Vec<(u16, u16, u16)> = self
+            .active
+            .iter()
+            .filter_map(|(&id, &global)| self.profiles.get(&id).map(|&p| (id, global, p)))
+            .collect();
+        for &(id, global, _) in &pads {
+            if let Err(error) = self.backend.unplug(u32::from(global)) {
+                tracing::warn!(controller = id, slot = global, error = %error, "could not unplug a controller to start a fresh sign-in keyboard");
+            }
+        }
+        // Windows removes the pads' devices before the next arrival counts as a first one.
+        std::thread::sleep(KEYBOARD_REFRESH_GAP);
+        crate::input::lock_curtain::raise_sign_in_before_plug();
+        crate::input::keyboard_scale::wait_before_plug();
+        crate::input::keyboard_scale::note_first_plug();
+        let mut plugged = 0;
+        for &(id, global, profile) in &pads {
+            match self.backend.plug(u32::from(global), profile) {
+                Ok(()) => {
+                    plugged += 1;
+                    self.last_feedback.remove(&id);
+                    self.feedback_failures.remove(&id);
+                    if profile == VHF_STEAM_CONTROLLER {
+                        self.send_steam_attributes(id);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(controller = id, slot = global, error = %error, "could not plug a controller back in after ending the sign-in keyboard");
+                }
+            }
+        }
+        tracing::info!(controllers = pads.len(), plugged, "{done}");
+        crate::input::keyboard_scale::report_fresh_keyboard(replaced);
     }
     /// What the pads opened after these must keep (#138).
     pub(super) fn memory(&self) -> PadMemory {

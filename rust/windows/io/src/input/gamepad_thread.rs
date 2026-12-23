@@ -201,6 +201,12 @@ pub(super) trait Pads {
     }
     /// Takes over what the pads before these kept.
     fn remember(&mut self, _memory: PadMemory) {}
+    /// At a stream's start: replaces a sign-in touch keyboard running at another scale than the
+    /// stream's, plugging the pads in again so Windows starts a fresh one.
+    fn refresh_sign_in_keyboard(&mut self) {}
+    /// When the sign-in screen came to the front with a keyboard to replace (one started while
+    /// something else was in front): replaces it, plugging the pads in again.
+    fn refresh_due_keyboard(&mut self) {}
 }
 impl Pads for Gamepads {
     fn warnings(&mut self, warnings: Arc<butterpollo_session::session::Warnings>) {
@@ -308,6 +314,12 @@ impl Pads for Gamepads {
     }
     fn remember(&mut self, memory: PadMemory) {
         Gamepads::remember(self, memory);
+    }
+    fn refresh_sign_in_keyboard(&mut self) {
+        Gamepads::refresh_sign_in_keyboard(self);
+    }
+    fn refresh_due_keyboard(&mut self) {
+        Gamepads::refresh_due_keyboard(self);
     }
 }
 
