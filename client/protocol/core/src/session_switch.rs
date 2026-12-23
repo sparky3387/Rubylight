@@ -1,9 +1,11 @@
-//! A host restarting because Windows switched or ended its console session.
+//! A host restarting because Windows switched or ended its console session mid-stream.
 //!
-//! The host runs in the PC's console session. When Windows moves the console to another session
-//! (signing in from "I forgot my PIN", switching user, an RDP session taking over) or logs the
-//! session off, the Rubylight service stops the host and starts the next one in the new session.
-//! The stream cannot outlive that process, and the game it ran usually ends with the old session.
+//! The host runs in the PC's console session. Some things a player does on the stream make
+//! Windows move the console to another session: signing in on the lock screen through "I forgot
+//! my PIN" (a temporary session, then back to their own), or signing in as another user. Signing
+//! out ends the session. Either way the Rubylight service stops the host and starts the next one
+//! in the new session. The stream cannot outlive that process, and the game it ran usually ends
+//! with the old session.
 //!
 //! A client that sends [`LAUNCH_PARAMETER`]`=1` at `/launch` and `/resume` is told so with the
 //! 0x0109 termination reason [`TERMINATION`] instead of the host's ordinary "the host closed the
